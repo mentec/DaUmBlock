@@ -762,12 +762,9 @@ private:
     hashStoreReady = false;
     if (gFsMutex) xSemaphoreTake(gFsMutex, portMAX_DELAY);
     if (blockFile) blockFile.close();
-    bool deletedOldEarly = false;
-    if (!incremental && freeBefore < 700U * 1024U) {
-      LittleFS.remove("/blocklist.bin");
-      LittleFS.remove("/blocklist.idx");
-      deletedOldEarly = true;
-    }
+    // Never delete the active store to make room: a failed rebuild must leave
+    // the last known-good database available. If there is not enough space,
+    // the staged build will fail and the active files remain untouched.
     if (gFsMutex) xSemaphoreGive(gFsMutex);
 
     cleanupTempBuckets();
@@ -838,13 +835,14 @@ private:
       vTaskDelay(pdMS_TO_TICKS(40));
     }
 
-    // Safety Guard: If ALL downloads failed (0 hashes collected) and we didn't delete old store, preserve old store!
-    if (sync.hashesCollected == 0 && enabledTotal > 0 && !deletedOldEarly) {
+    // Any failed source invalidates this staged generation. Do not publish a
+    // partial database: preserve the currently active blocklist instead.
+    if (sync.hadError || (sync.hashesCollected == 0 && enabledTotal > 0)) {
       cleanupTempBuckets();
       loadHashStoreFromFlash();
       sync.phase = 4;
       sync.hadError = true;
-      safeStrCopy(sync.message, "Falha ao baixar listas. Hashes anteriores mantidos.", sizeof(sync.message));
+      safeStrCopy(sync.message, "Sincronizacao incompleta. Base anterior preservada.", sizeof(sync.message));
       sync.done = true;
       sync.running = false;
       if (lifecycleHook) lifecycleHook(false);
@@ -854,12 +852,15 @@ private:
     for (uint8_t b = 0; b < HASH_BUCKETS; b++) {
       flushBucketBuffer(b, bucketsBase, bucketCounts);
     }
-
-    if (!incremental && !deletedOldEarly) {
-      if (gFsMutex) xSemaphoreTake(gFsMutex, portMAX_DELAY);
-      LittleFS.remove("/blocklist.bin");
-      LittleFS.remove("/blocklist.idx");
-      if (gFsMutex) xSemaphoreGive(gFsMutex);
+    if (sync.flashLimitReached || sync.hadError) {
+      cleanupTempBuckets();
+      loadHashStoreFromFlash();
+      sync.hadError = true;
+      sync.done = true;
+      sync.running = false;
+      safeStrCopy(sync.message, "Limite de Flash ou erro de escrita. Base anterior preservada.", sizeof(sync.message));
+      if (lifecycleHook) lifecycleHook(false);
+      return;
     }
 
     // PHASE 2: Sort & Deduplicate (merging with existing /blocklist.bin in incremental mode!)
@@ -909,26 +910,36 @@ private:
         uint32_t hi = oldOffsets[b + 1];
         if (hi > lo) {
           size_t existingCnt = hi - lo;
-          if (existingCnt > sortCap) existingCnt = sortCap;
-          oldBin.seek((size_t)lo * 8U);
-          size_t rd = oldBin.read((uint8_t *)sortBuf, existingCnt * 8U);
-          count = rd / 8U;
+          if (existingCnt > sortCap) {
+            sync.hadError = true;
+          } else {
+            oldBin.seek((size_t)lo * 8U);
+            size_t rd = oldBin.read((uint8_t *)sortBuf, existingCnt * 8U);
+            count = rd / 8U;
+            if (count != existingCnt) sync.hadError = true;
+          }
         }
       }
       if (LittleFS.exists(p)) {
         File bf = LittleFS.open(p, "r");
-        if (bf && count < sortCap) {
-          size_t maxBytes = (sortCap - count) * 8U;
-          size_t toRead = bf.size();
-          if (toRead > maxBytes) toRead = maxBytes;
-          size_t rd = bf.read((uint8_t *)(sortBuf + count), toRead);
-          count += rd / 8U;
+        if (bf) {
+          size_t bytes = bf.size();
+          size_t capacity = (sortCap - count) * 8U;
+          // Refuse an oversized bucket instead of silently truncating hashes.
+          if ((bytes % 8U) != 0 || bytes > capacity) {
+            sync.hadError = true;
+          } else {
+            size_t rd = bf.read((uint8_t *)(sortBuf + count), bytes);
+            if (rd != bytes) sync.hadError = true;
+            count += rd / 8U;
+          }
         }
         if (bf) bf.close();
         LittleFS.remove(p);
       }
       if (gFsMutex) xSemaphoreGive(gFsMutex);
 
+      if (sync.hadError) break;
       if (count > 0) {
         std::sort(sortBuf, sortBuf + count);
         uint64_t *endPtr = std::unique(sortBuf, sortBuf + count);
@@ -947,26 +958,75 @@ private:
     newOffsets[HASH_BUCKETS] = totalUnique;
 
     uint32_t finalEstRaw = rawBytesEstimate + (incremental ? oldEstRaw : 0);
+    if (sync.hadError || !outBin) {
+      if (oldBin) oldBin.close();
+      if (outBin) outBin.close();
+      cleanupTempBuckets();
+      if (gFsMutex) xSemaphoreTake(gFsMutex, portMAX_DELAY);
+      if (LittleFS.exists("/blocklist.new")) LittleFS.remove("/blocklist.new");
+      if (gFsMutex) xSemaphoreGive(gFsMutex);
+      loadHashStoreFromFlash();
+      sync.hadError = true;
+      sync.done = true;
+      sync.running = false;
+      safeStrCopy(sync.message, "Erro ao compactar. Base anterior preservada.", sizeof(sync.message));
+      if (lifecycleHook) lifecycleHook(false);
+      return;
+    }
 
+    // Write and validate the new index before touching the active generation.
     if (gFsMutex) xSemaphoreTake(gFsMutex, portMAX_DELAY);
     if (oldBin) oldBin.close();
+    outBin.flush();
     outBin.close();
-    if (incremental) {
-      LittleFS.remove("/blocklist.bin");
-      LittleFS.remove("/blocklist.idx");
-    }
-    LittleFS.rename("/blocklist.new", "/blocklist.bin");
-
-    File idx = LittleFS.open("/blocklist.idx", "w");
-    if (idx) {
+    File idxTmp = LittleFS.open("/blocklist.idx.new", "w");
+    bool idxOk = false;
+    if (idxTmp) {
       uint32_t magic = 0x48415348;
-      idx.write((const uint8_t *)&magic, 4);
-      idx.write((const uint8_t *)&totalUnique, 4);
-      idx.write((const uint8_t *)&finalEstRaw, 4);
-      idx.write((const uint8_t *)newOffsets, sizeof(newOffsets));
-      idx.close();
+      size_t expected = 12U + sizeof(newOffsets);
+      size_t wrote = idxTmp.write((const uint8_t *)&magic, 4);
+      wrote += idxTmp.write((const uint8_t *)&totalUnique, 4);
+      wrote += idxTmp.write((const uint8_t *)&finalEstRaw, 4);
+      wrote += idxTmp.write((const uint8_t *)newOffsets, sizeof(newOffsets));
+      idxTmp.flush();
+      idxTmp.close();
+      File check = LittleFS.open("/blocklist.idx.new", "r");
+      idxOk = (wrote == expected && check && check.size() == expected);
+      if (check) check.close();
+    }
+    bool binOk = LittleFS.exists("/blocklist.new") &&
+                 LittleFS.open("/blocklist.new", "r").size() == (size_t)totalUnique * 8U;
+    bool movedOldBin = false, movedOldIdx = false, movedNewBin = false, movedNewIdx = false;
+    if (idxOk && binOk) {
+      LittleFS.remove("/blocklist.bin.bak");
+      LittleFS.remove("/blocklist.idx.bak");
+      if (LittleFS.exists("/blocklist.bin")) movedOldBin = LittleFS.rename("/blocklist.bin", "/blocklist.bin.bak");
+      if (LittleFS.exists("/blocklist.idx")) movedOldIdx = LittleFS.rename("/blocklist.idx", "/blocklist.idx.bak");
+      movedNewBin = LittleFS.rename("/blocklist.new", "/blocklist.bin");
+      if (movedNewBin) movedNewIdx = LittleFS.rename("/blocklist.idx.new", "/blocklist.idx");
+    }
+    bool committed = idxOk && binOk && movedNewBin && movedNewIdx;
+    if (!committed) {
+      if (movedNewBin) LittleFS.remove("/blocklist.bin");
+      if (movedNewIdx) LittleFS.remove("/blocklist.idx");
+      if (movedOldBin) LittleFS.rename("/blocklist.bin.bak", "/blocklist.bin");
+      if (movedOldIdx) LittleFS.rename("/blocklist.idx.bak", "/blocklist.idx");
+      LittleFS.remove("/blocklist.new");
+      LittleFS.remove("/blocklist.idx.new");
+    } else {
+      LittleFS.remove("/blocklist.bin.bak");
+      LittleFS.remove("/blocklist.idx.bak");
     }
     if (gFsMutex) xSemaphoreGive(gFsMutex);
+    if (!committed) {
+      loadHashStoreFromFlash();
+      sync.hadError = true;
+      sync.done = true;
+      sync.running = false;
+      safeStrCopy(sync.message, "Falha ao publicar nova base. Base anterior restaurada.", sizeof(sync.message));
+      if (lifecycleHook) lifecycleHook(false);
+      return;
+    }
 
     syncedNativeMask = gConfig.nativeTrackersMask;
     syncedCategoriesMask = gConfig.categoriesMask;
