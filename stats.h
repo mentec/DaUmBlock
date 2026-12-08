@@ -432,18 +432,45 @@ public:
     }
   }
 
-  void saveToFlash() {
+  bool saveToFlash() {
+    bool ok = false;
     if (gFsMutex) xSemaphoreTake(gFsMutex, portMAX_DELAY);
     File f = LittleFS.open("/stats.tmp", "w");
     if (f) {
-      f.write((const uint8_t *)&data, sizeof(data));
+      size_t expected = sizeof(data);
+      size_t wrote = f.write((const uint8_t *)&data, expected);
+      f.flush();
       f.close();
-      LittleFS.remove("/stats.bin");
-      LittleFS.rename("/stats.tmp", "/stats.bin");
+
+      File verify = LittleFS.open("/stats.tmp", "r");
+      bool valid = verify && verify.size() == expected;
+      if (verify) {
+        PersistentStats check;
+        valid = valid && verify.read((uint8_t *)&check, sizeof(check)) == sizeof(check)
+                && check.magic == 0x57A75002;
+        verify.close();
+      }
+
+      if (wrote == expected && valid) {
+        LittleFS.remove("/stats.bak");
+        bool movedOld = false;
+        if (LittleFS.exists("/stats.bin")) movedOld = LittleFS.rename("/stats.bin", "/stats.bak");
+        bool movedNew = LittleFS.rename("/stats.tmp", "/stats.bin");
+        if (movedNew) {
+          LittleFS.remove("/stats.bak");
+          ok = true;
+        } else if (movedOld) {
+          LittleFS.rename("/stats.bak", "/stats.bin");
+        }
+      }
     }
+    if (!ok) LittleFS.remove("/stats.tmp");
     if (gFsMutex) xSemaphoreGive(gFsMutex);
-    dirty = false;
-    lastSaveMs = millis();
+    if (ok) {
+      dirty = false;
+      lastSaveMs = millis();
+    }
+    return ok;
   }
 
   void loadFromFlash() {
