@@ -253,7 +253,8 @@ public:
     memset(&sync, 0, sizeof(sync));
     safeStrCopy(sync.message, "Pronto", sizeof(sync.message));
 
-    // Reclaim any orphaned /_b*.tmp files left by unexpected power loss / interrupted sync
+    // Recover an interrupted two-file commit before removing staging files.
+    recoverHashStoreCommit();
     cleanupTempBuckets();
 
     reloadCustomRules();
@@ -656,6 +657,38 @@ private:
     snprintf(out, sz, "/_b%02u.tmp", (unsigned)b);
   }
 
+  void recoverHashStoreCommit() {
+    if (gFsMutex) xSemaphoreTake(gFsMutex, portMAX_DELAY);
+    bool haveBackup = LittleFS.exists("/blocklist.bin.bak") || LittleFS.exists("/blocklist.idx.bak");
+    if (haveBackup) {
+      bool activePairValid = false;
+      File bin = LittleFS.open("/blocklist.bin", "r");
+      File idx = LittleFS.open("/blocklist.idx", "r");
+      if (bin && idx && idx.size() == 12U + sizeof(uint32_t) * (HASH_BUCKETS + 1U)) {
+        uint32_t magic = 0, count = 0, raw = 0, offsets[HASH_BUCKETS + 1];
+        activePairValid = idx.read((uint8_t *)&magic, 4) == 4 &&
+                          idx.read((uint8_t *)&count, 4) == 4 &&
+                          idx.read((uint8_t *)&raw, 4) == 4 &&
+                          idx.read((uint8_t *)offsets, sizeof(offsets)) == sizeof(offsets) &&
+                          magic == 0x48415348 && bin.size() == (size_t)count * 8U;
+      }
+      if (bin) bin.close();
+      if (idx) idx.close();
+      if (!activePairValid) {
+        LittleFS.remove("/blocklist.bin");
+        LittleFS.remove("/blocklist.idx");
+        if (LittleFS.exists("/blocklist.bin.bak")) LittleFS.rename("/blocklist.bin.bak", "/blocklist.bin");
+        if (LittleFS.exists("/blocklist.idx.bak")) LittleFS.rename("/blocklist.idx.bak", "/blocklist.idx");
+      } else {
+        LittleFS.remove("/blocklist.bin.bak");
+        LittleFS.remove("/blocklist.idx.bak");
+      }
+    }
+    LittleFS.remove("/blocklist.new");
+    LittleFS.remove("/blocklist.idx.new");
+    if (gFsMutex) xSemaphoreGive(gFsMutex);
+  }
+
   void cleanupTempBuckets() {
     char p[20];
     if (gFsMutex) xSemaphoreTake(gFsMutex, portMAX_DELAY);
@@ -677,25 +710,26 @@ private:
   void flushBucketBuffer(uint8_t b, uint64_t *bucketsBase, uint16_t *counts) {
     uint16_t cnt = counts[b];
     if (cnt == 0) return;
-    counts[b] = 0;
-    if (sync.flashLimitReached) return;
+    if (sync.flashLimitReached || sync.hadError) return;
 
     char p[20];
     bucketPath(b, p, sizeof(p));
     if (gFsMutex) xSemaphoreTake(gFsMutex, portMAX_DELAY);
-    if ((flushCount++ & 15U) == 0) {
-      if (!hasEnoughFlashForMore()) {
-        sync.flashLimitReached = true;
-        if (gFsMutex) xSemaphoreGive(gFsMutex);
-        vTaskDelay(1);
-        return;
-      }
+    if ((flushCount++ & 15U) == 0 && !hasEnoughFlashForMore()) {
+      sync.flashLimitReached = true;
+      if (gFsMutex) xSemaphoreGive(gFsMutex);
+      vTaskDelay(1);
+      return;
     }
     File f = LittleFS.open(p, "a");
+    size_t expected = (size_t)cnt * 8U;
+    size_t wrote = f ? f.write((const uint8_t *)(bucketsBase + ((size_t)b * BUCKET_BUF_HASHES)), expected) : 0;
     if (f) {
-      f.write((const uint8_t *)(bucketsBase + ((size_t)b * BUCKET_BUF_HASHES)), cnt * 8U);
+      f.flush();
       f.close();
     }
+    if (wrote != expected) sync.hadError = true;
+    else counts[b] = 0;
     if (gFsMutex) xSemaphoreGive(gFsMutex);
     vTaskDelay(1);
   }
